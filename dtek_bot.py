@@ -391,16 +391,13 @@ def check(test=False):
 
     sk = status_key(info)
     if test or state.get("status") != sk:
-        if not has_outage(info):
-            messages.append(STATUS_ON)  # о пропаже света не пишем
-        state["status"] = sk
+        state["status"] = sk  # сообщения о статусе света не отправляем
 
     emergency = is_emergency(info)
     days = days_of(fact)
     today_key = "sched_" + now().strftime("%d.%m.%Y")
     if emergency:
-        if test or not state.get("emergency"):
-            cards.append((GRAY_DAY, None, "⚠️ Діють екстрені відключення"))
+        pass  # серую табличку не отправляем, обычный график на сегодня придёт после экстренных
     elif state.get("emergency"):
         state.pop(today_key, None)  # экстренные закончились: снова прислать обычный график на сегодня
     state["emergency"] = emergency
@@ -432,7 +429,8 @@ def check(test=False):
             state[key] = 1
             if kind == "off" and has_outage(info):
                 continue  # света уже нет, предупреждать не о чем
-            warnings.append(WARN_OFF if kind == "off" else WARN_ON)
+            if kind == "off":
+                warnings.append(WARN_OFF)  # о включении не предупреждаем
 
     # чистим старые даты
     keep = {"sched_" + d for d, _ in days_of(fact)}
@@ -477,12 +475,10 @@ def demo():
             cards.append((day, None, f"👋 Любі друзі,\n🔅 ось {title}"))
             if n == 0:
                 cards.append((day, None, f"👋 Любі друзі,\n🔅 ось {title} (оновлено)"))
-    cards.append((GRAY_DAY, None, "⚠️ Діють екстрені відключення"))
     for png, (_, _, caption) in zip(render_cards([(d, h) for d, h, _ in cards]), cards):
         send_photo(png, caption)
-    for text in (WARN_OFF, WARN_ON, STATUS_ON, "⚠️ Бот не може отримати дані з сайту ДТЕК."):
-        send(text)
-    log(f"Тест: отправлено картинок {len(cards)}, текстов 4")
+    send(WARN_OFF)
+    log(f"Тест: отправлено картинок {len(cards)}, текстов 1")
 
 
 def main():
@@ -500,7 +496,7 @@ def main():
             state = load_state()
             state["errors"] = state.get("errors", 0) + 1
             if state["errors"] == 4:  # примерно час подряд не работает
-                send("⚠️ Бот не може отримати дані з сайту ДТЕК.")
+                log("Сайт ДТЕК недоступен около часа")
             STATE_FILE.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
         return
     log("Бот запущен.")
@@ -513,7 +509,7 @@ def main():
             errors += 1
             log(f"Ошибка: {e}")
             if errors == 6:  # примерно час подряд не работает
-                send("⚠️ Бот не може отримати дані з сайту ДТЕК. Перевірте dtek_bot.log")
+                log("Сайт ДТЕК недоступен около часа")
         time.sleep(CHECK_EVERY_MIN * 60)
 
 
