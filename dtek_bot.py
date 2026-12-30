@@ -34,7 +34,8 @@ TG_CHAT_ID = os.environ.get("TG_CHAT_ID") or "ВСТАВЬ_ID_ГРУППЫ"
 STREET = os.environ.get("STREET") or "вул. Окіпної Раїси"   # точно как в списке на сайте
 HOUSE = os.environ.get("HOUSE") or "7/А"
 
-GROUP = None          # группа графика (например "GPV2.1"); None = определить по адресу автоматически
+GROUP = None          # не используется: группы задаются в LINES
+LINES = {"1.1": "Лінія 1", "60.1": "Лінія 2"}  # группы YASNO для дома 7/А и подписи к ним
 CHECK_EVERY_MIN = 10  # как часто проверять сайт
 HEADLESS = True       # если сайт не пускает, поставь False (откроется видимое окно браузера)
 # ===============================================
@@ -115,8 +116,70 @@ def read_fact(page):
     return fact
 
 
+YASNO_URL = "https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/25/dsos/902/planned-outages"
+
+
+def slots_to_day(slots):
+    """Слоты YASNO (минуты от полуночи) -> {"1": "yes"/"no"/"first"/"second"/"maybe"..., ..., "24": ...}."""
+    half = ["on"] * 48
+    for s in slots or []:
+        kind = str(s.get("type", ""))
+        if kind == "NotPlanned":
+            continue
+        mark = "off" if kind == "Definite" else "maybe"
+        for i in range(int(s.get("start", 0)) // 30, min(48, -(-int(s.get("end", 0)) // 30))):
+            if half[i] != "off":
+                half[i] = mark
+    day = {}
+    for h in range(24):
+        a, b = half[2 * h], half[2 * h + 1]
+        if a == b == "off":
+            v = "no"
+        elif a == "off" and b == "on":
+            v = "first"
+        elif a == "on" and b == "off":
+            v = "second"
+        elif a == "on" and b == "on":
+            v = "yes"
+        elif a == b == "maybe":
+            v = "maybe"
+        elif b == "on":
+            v = "first" if a == "off" else "mfirst"
+        elif a == "on":
+            v = "second" if b == "off" else "msecond"
+        else:
+            v = "no" if "off" in (a, b) else "maybe"
+        day[str(h + 1)] = v
+    return day
+
+
 def fetch_site():
-    """Открывает страницу в браузере, возвращает (fact, house_info)."""
+    """Берёт график из открытого источника YASNO. Возвращает (fact, info): fact["data"][ts][группа] = день."""
+    r = requests.get(YASNO_URL, timeout=30, headers={"User-Agent": UA, "Accept": "application/json"})
+    r.raise_for_status()
+    data = r.json()
+    fact = {"data": {}}
+    emergency = False
+    for grp in LINES:
+        g = data.get(grp)
+        if not g:
+            raise RuntimeError(f"Группа {grp} не найдена в YASNO. Есть: {list(data)[:10]}")
+        for name in ("today", "tomorrow"):
+            d = g.get(name) or {}
+            status = d.get("status")
+            if name == "today" and status == "EmergencyShutdowns":
+                emergency = True
+            if status != "ScheduleApplies" or not d.get("date"):
+                continue
+            ts = str(int(datetime.fromisoformat(d["date"]).timestamp()))
+            fact["data"].setdefault(ts, {})[grp] = slots_to_day(d.get("slots"))
+    info = {"type": "", "sub_type": "Екстрені відключення" if emergency else "", "start_date": "", "end_date": "",
+            "sub_type_reason": list(LINES), "_updated": "", "_flags": {}}
+    return fact, info
+
+
+def fetch_dtek():
+    """Старый способ: сайт ДТЭК (с серверов GitHub закрыт защитой Incapsula)."""
     with sync_playwright() as p:
         browser = launch_browser(p)
         ctx = browser.new_context(locale="uk-UA", timezone_id="Europe/Kyiv", user_agent=UA,
@@ -439,48 +502,47 @@ def check(test=False):
 
     emergency = is_emergency(info)
     days = days_of(fact)
-    today_key = "sched_" + now().strftime("%d.%m.%Y")
+    today = now().strftime("%d.%m.%Y")
     if emergency:
-        pass  # серую табличку не отправляем, обычный график на сегодня придёт после экстренных
+        pass  # во время экстренных отключений ничего не отправляем
     elif state.get("emergency"):
-        state.pop(today_key, None)  # экстренные закончились: снова прислать обычный график на сегодня
+        for grp in LINES:  # экстренные закончились: снова прислать обычный график на сегодня
+            state.pop(f"sched_{grp}_{today}", None)
     state["emergency"] = emergency
 
-    if group:
+    for grp, line in LINES.items():
         for n, (date, day_data) in enumerate(days[:2]):
-            day = day_data.get(group)
-            if not day:
+            day = day_data.get(grp)
+            if not day or (emergency and date == today):
                 continue
-            key = "sched_" + date
-            if emergency and key == today_key:
-                continue
+            key = f"sched_{grp}_{date}"
             sig = json.dumps(day, sort_keys=True)
             if test or state.get(key) != sig:
-                title = ("графік на сьогодні " if n == 0 else "графік на завтра ") + date
-                if state.get(key) and not test:
-                    title += " (оновлено)"
-                cards.append((day, None, f"👋 Любі друзі,\n🔅 ось {title}"))
+                title = ("графік на сьогодні " if date == today else "графік на завтра ") + date
+                mark = f"{line}, оновлено" if state.get(key) and not test else line
+                cards.append((day, None, f"👋 Любі друзі,\n🔅 ось {title} ({mark})"))
                 state[key] = sig
-    else:
-        log("Группа графика не определена: поставь GROUP вручную в настройках.")
 
     warnings = []
-    if group and not emergency:
-        for when, kind in upcoming_switches(fact, group, now()):
-            key = f"warn_{when:%Y%m%d%H%M}_{kind}"
-            if state.get(key):
-                continue
-            state[key] = 1
-            if kind == "off" and has_outage(info):
-                continue  # света уже нет, предупреждать не о чем
-            if kind == "off":
-                warnings.append(WARN_OFF)  # о включении не предупреждаем
+    if not emergency:
+        soon = {}
+        for grp, line in LINES.items():
+            for when, kind in upcoming_switches(fact, grp, now()):
+                key = f"warn_{grp}_{when:%Y%m%d%H%M}_{kind}"
+                if state.get(key):
+                    continue
+                state[key] = 1
+                if kind == "off":  # о включении не предупреждаем
+                    soon.setdefault(when, []).append(line)
+        for when in sorted(soon):
+            warnings.append(f"{WARN_OFF} ({' і '.join(soon[when])})")
 
     # чистим старые даты
-    keep = {"sched_" + d for d, _ in days_of(fact)}
-    state = {k: v for k, v in state.items() if not k.startswith("sched_") or k in keep}
-    days_keep = {datetime.strptime(d, "%d.%m.%Y").strftime("%Y%m%d") for d, _ in days_of(fact)}
-    state = {k: v for k, v in state.items() if not k.startswith("warn_") or k[5:13] in days_keep}
+    dates = {d for d, _ in days}
+    state = {k: v for k, v in state.items() if not k.startswith("sched_") or k.split("_")[-1] in dates}
+    days_keep = {datetime.strptime(d, "%d.%m.%Y").strftime("%Y%m%d") for d in dates}
+    state = {k: v for k, v in state.items()
+             if not k.startswith("warn_") or (re.search(r"\d{12}", k) or [""])[0][:8] in days_keep}
     state["errors"] = 0
 
     if test:
@@ -509,19 +571,18 @@ def check(test=False):
 def demo():
     """Тест: отправить в группу все виды сообщений на текущих данных. Память бота не меняется."""
     fact, info = fetch_site()
-    group = detect_group(info)
     days = days_of(fact)
+    today = now().strftime("%d.%m.%Y")
     cards = []
-    for n, (date, day_data) in enumerate(days[:2]):
-        day = day_data.get(group) if group else None
-        if day:
-            title = ("графік на сьогодні " if n == 0 else "графік на завтра ") + date
-            cards.append((day, None, f"👋 Любі друзі,\n🔅 ось {title}"))
-            if n == 0:
-                cards.append((day, None, f"👋 Любі друзі,\n🔅 ось {title} (оновлено)"))
+    for grp, line in LINES.items():
+        for date, day_data in days[:2]:
+            day = day_data.get(grp)
+            if day:
+                title = ("графік на сьогодні " if date == today else "графік на завтра ") + date
+                cards.append((day, None, f"👋 Любі друзі,\n🔅 ось {title} ({line})"))
     for png, (_, _, caption) in zip(render_cards([(d, h) for d, h, _ in cards]), cards):
         send_photo(png, caption)
-    send(WARN_OFF)
+    send(f"{WARN_OFF} ({' і '.join(LINES.values())})")
     log(f"Тест: отправлено картинок {len(cards)}, текстов 1")
 
 
