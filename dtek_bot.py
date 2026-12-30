@@ -88,30 +88,74 @@ JS_AJAX = """async ([street, update]) => {
 }"""
 
 
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+STEALTH_JS = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+Object.defineProperty(navigator, 'languages', {get: () => ['uk-UA', 'uk', 'en-US', 'en']});
+Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+window.chrome = window.chrome || {runtime: {}};
+"""
+
+
+def launch_browser(p):
+    args = ["--disable-blink-features=AutomationControlled"]
+    try:  # новый headless-режим, его сложнее отличить от обычного Chrome
+        return p.chromium.launch(headless=HEADLESS, channel="chromium", args=args)
+    except Exception:
+        return p.chromium.launch(headless=HEADLESS, args=args)
+
+
+def read_fact(page):
+    fact = page.evaluate(JS_FACT)
+    if not fact:
+        m = re.search(r"DisconSchedule\.fact\s*=\s*(\{.*?\})\s*(?:;|\n|</script>)", page.content(), re.S)
+        if m:
+            fact = json.loads(m.group(1))
+    return fact
+
+
 def fetch_site():
     """Открывает страницу в браузере, возвращает (fact, house_info)."""
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=HEADLESS)
-        ctx = browser.new_context(locale="uk-UA", timezone_id="Europe/Kyiv")
+        browser = launch_browser(p)
+        ctx = browser.new_context(locale="uk-UA", timezone_id="Europe/Kyiv", user_agent=UA,
+                                  viewport={"width": 1366, "height": 768},
+                                  extra_http_headers={"Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8"})
+        ctx.add_init_script(STEALTH_JS)
         page = ctx.new_page()
         page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(5000)  # дать защите сайта и скриптам отработать
 
-        fact = page.evaluate(JS_FACT)
-        if not fact:
-            m = re.search(r"DisconSchedule\.fact\s*=\s*(\{.*?\})\s*(?:;|\n|</script>)", page.content(), re.S)
-            if m:
-                fact = json.loads(m.group(1))
+        # защита сайта (Incapsula) может сначала показать проверку: ждём и при необходимости перезагружаем
+        fact = None
+        for attempt in range(6):
+            page.wait_for_timeout(5000)
+            try:
+                fact = read_fact(page)
+            except Exception:
+                fact = None
+            if fact:
+                break
+            if attempt in (1, 3):
+                page.reload(wait_until="domcontentloaded", timeout=60000)
 
         flags = page.evaluate(JS_FLAGS) or {}
         update = (fact or {}).get("update", "")
-        raw = page.evaluate(JS_AJAX, [STREET, update])
+        resp, raw = None, ""
+        for attempt in range(3):
+            raw = page.evaluate(JS_AJAX, [STREET, update])
+            try:
+                resp = json.loads(raw)
+                break
+            except Exception:
+                page.wait_for_timeout(4000)
+                page.reload(wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(6000)
         browser.close()
 
-    try:
-        resp = json.loads(raw)
-    except Exception:
-        raise RuntimeError("Сайт вернул не JSON. Начало ответа: " + raw[:300])
+    if resp is None:
+        raise RuntimeError(("Страница загрузилась" if fact else "Страница НЕ загрузилась")
+                           + ", сайт вернул не JSON. Начало ответа: " + raw[:200])
 
     if resp.get("fact"):
         fact = resp["fact"]
